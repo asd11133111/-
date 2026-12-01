@@ -1,0 +1,7 @@
+Package: com.xiaowang.otadelay
+Name: 小旺数码 OTA 助手
+Version: 2.0
+Architecture: iphoneos-arm
+Description: 小旺数码专用：一机一码激活，root 写入监督、90 天延迟与 AlternateSU 配置。
+Maintainer: 库克远房老表 (微信 13319551049)
+Depends: firmware (>= 14.0)
