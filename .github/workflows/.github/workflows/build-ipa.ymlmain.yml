@@ -21,3 +21,4 @@ jobs:
           name: 小旺数码-IPA
           path: phone-agent/packages/*.ipa
           if-no-files-found: error
+
