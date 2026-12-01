@@ -1,0 +1,72 @@
+name: Build 小旺数码 IPA
+
+# 把这个工程目录整体上传到自己的 GitHub 仓库（含 phone-agent 和 .github 两个文件夹），
+# 打开 Actions -> Build 小旺数码 IPA -> Run workflow，跑完在 Artifacts 下载「小旺数码-IPA」。
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Theos
+        uses: Randomblock1/theos-action@v1
+
+      - name: Build IPA
+        working-directory: phone-agent
+        run: make clean && make package FINALPACKAGE=1
+
+      - name: Verify IPA
+        working-directory: phone-agent
+        continue-on-error: true
+        run: |
+          echo "===== packages 目录 ====="
+          ls -la packages/ || true
+          echo ""
+          echo "===== IPA 完整清单 ====="
+          unzip -l packages/*.ipa || true
+          echo ""
+          echo "===== Payload 内部结构 ====="
+          unzip -Z1 packages/*.ipa | grep -E '^Payload/' | head -60 || true
+          echo ""
+          APP_DIR="$(unzip -Z1 packages/*.ipa | grep -E '^Payload/[^/]+\.app/$' | head -1)"
+          APP_DIR="${APP_DIR%/}"
+          echo "APP_DIR = $APP_DIR"
+          echo ""
+          echo "===== 包内 Info.plist 的 CFBundleExecutable ====="
+          unzip -p packages/*.ipa "${APP_DIR}/Info.plist" > /tmp/ipa-info.plist 2>/dev/null || true
+          EXEC="$(grep -A1 CFBundleExecutable /tmp/ipa-info.plist 2>/dev/null | grep -o '<string>[^<]*</string>' | head -1 | sed 's#<string>##;s#</string>##')"
+          echo "CFBundleExecutable = $EXEC"
+          echo ""
+          echo "===== 主程序是否存在 ====="
+          if [ -n "$EXEC" ] && unzip -Z1 packages/*.ipa | grep -qE "^${APP_DIR}/${EXEC}$"; then
+            echo "MAIN_EXECUTABLE_OK —— 主程序 $EXEC 在包内，安装器能找到"
+          else
+            echo "MAIN_EXECUTABLE_MISSING —— 找不到 $EXEC，这就是装不上的原因"
+          fi
+          echo ""
+          echo "===== 包内文件总数 ====="
+          unzip -Z1 packages/*.ipa | wc -l
+
+      - name: Make TIPA
+        working-directory: phone-agent
+        continue-on-error: true
+        run: |
+          for f in packages/*.ipa; do
+            cp -f "$f" "packages/小旺数码.tipa"
+            echo "已生成 packages/小旺数码.tipa"
+          done
+          ls -la packages/
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: 小旺数码-IPA
+          path: |
+            phone-agent/packages/*.ipa
+            phone-agent/packages/*.tipa
+          if-no-files-found: error
