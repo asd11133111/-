@@ -406,7 +406,11 @@
     if (![self ensureActivated]) return;
     [self appendLog:@"正在重启 SpringBoard..."];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        [OTARootHelper runRootCommand:@"killall -9 SpringBoard"];
+        // iOS 上没有 killall 命令，改用 root helper 按进程名发送 SIGKILL
+        NSString *out = [OTARootHelper killProcess:@"SpringBoard"];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self appendLog:[NSString stringWithFormat:@"重启指令: %@", out]];
+        });
     });
 }
 

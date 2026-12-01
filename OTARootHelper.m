@@ -4,6 +4,10 @@
 #import <unistd.h>
 #import <string.h>
 #import <stdlib.h>
+#import <errno.h>
+#import <signal.h>
+#import <sys/stat.h>
+#import <sys/sysctl.h>
 
 // 与 TrollStore TSUtil.m 完全一致的提权方式
 #define POSIX_SPAWN_PERSONA_FLAGS_OVERRIDE 1
@@ -31,19 +35,66 @@ static NSString *const kBuiltinASUP = @"<?xml version=\"1.0\" encoding=\"UTF-8\"
 "  <key>MobileAssetServerURL-com.apple.MobileAsset.RecoveryOSUpdateBrain</key><string>https://mesu.apple.com/assets/tvOS15DeveloperSeed</string>\n"
 "</dict></plist>";
 
+// 有 root 权限时才会尝试的 shell 路径（越狱机才有 /bin/sh）
+static NSString *const kShellCandidates[] = {
+    @"/bin/sh", @"/usr/bin/sh", @"/var/jb/bin/sh", @"/bin/bash", @"/var/jb/bin/bash"
+};
+
+#pragma mark - 工具
+
+static NSString *errnoName(int e) {
+    switch (e) {
+        case 0:   return @"OK";
+        case 1:   return @"EPERM 操作不允许";
+        case 2:   return @"ENOENT 路径不存在";
+        case 9:   return @"EBADF 非法文件句柄";
+        case 13:  return @"EACCES 权限不足";
+        case 22:  return @"EINVAL 参数非法";
+        case 78:  return @"ENOSYS 系统不支持";
+        default:  return [NSString stringWithFormat:@"errno %d", e];
+    }
+}
+
+// 按进程名找 pid 并 SIGKILL（替代不存在的 killall 命令）
+static int killProcessesNamed(const char *name) {
+    int killed = 0;
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    size_t len = 0;
+    if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0) return 0;
+    struct kinfo_proc *procs = (struct kinfo_proc *)malloc(len);
+    if (!procs) return 0;
+    if (sysctl(mib, 4, procs, &len, NULL, 0) == 0) {
+        int count = (int)(len / sizeof(struct kinfo_proc));
+        for (int i = 0; i < count; i++) {
+            if (strcmp(procs[i].kp_proc.p_comm, name) == 0) {
+                if (kill(procs[i].kp_proc.p_pid, SIGKILL) == 0) killed++;
+            }
+        }
+    }
+    free(procs);
+    return killed;
+}
+
 @implementation OTARootHelper
 
-// 抄自 TrollStore spawnRoot：把子进程 uid/gid 设为 0
-+ (NSString *)runRootCommand:(NSString *)command {
-    NSArray *args = @[@"-c", command];
-    NSString *shell = @"/bin/sh";
+#pragma mark - 后端一：拉起自身（root helper 模式）
+// iOS 系统里没有 /bin/sh，posix_spawn 会返回 ENOENT(-2)。
+// 正确做法和 TrollStore 一致：不是执行 shell，而是拉起一个真实二进制。
+// 这里让本 App 自己充当 root helper —— 用 persona override 把自己再拉起一遍，
+// 子进程以 uid 0 运行，直接用 Foundation / POSIX 完成文件操作，全程不需要 shell。
 
-    NSMutableArray *argsM = args.mutableCopy ?: [NSMutableArray new];
-    [argsM insertObject:shell atIndex:0];
-    NSUInteger argCount = argsM.count;
++ (NSString *)spawnSelfAsRoot:(NSArray *)args {
+    NSString *exe = [[NSBundle mainBundle] executablePath];
+    if (exe.length == 0) return @"ERR:找不到自身可执行路径";
+
+    NSMutableArray *all = [NSMutableArray arrayWithObject:exe];
+    [all addObject:@"--root-helper"];
+    [all addObjectsFromArray:args];
+
+    NSUInteger argCount = all.count;
     char **argsC = (char **)calloc(argCount + 1, sizeof(char *));
     for (NSUInteger i = 0; i < argCount; i++) {
-        argsC[i] = strdup([argsM[i] UTF8String]);
+        argsC[i] = strdup([[all objectAtIndex:i] UTF8String]);
     }
     argsC[argCount] = NULL;
 
@@ -61,7 +112,77 @@ static NSString *const kBuiltinASUP = @"<?xml version=\"1.0\" encoding=\"UTF-8\"
     posix_spawn_file_actions_adddup2(&action, outPipe[1], STDERR_FILENO);
     posix_spawn_file_actions_addclose(&action, outPipe[0]);
 
-    pid_t pid;
+    pid_t pid = -1;
+    int spawnError = posix_spawn(&pid, [exe fileSystemRepresentation], &action, &attr,
+                                 (char *const *)argsC, NULL);
+    posix_spawnattr_destroy(&attr);
+    posix_spawn_file_actions_destroy(&action);
+    for (NSUInteger i = 0; i < argCount; i++) free(argsC[i]);
+    free(argsC);
+
+    if (spawnError != 0) {
+        close(outPipe[0]);
+        close(outPipe[1]);
+        return [NSString stringWithFormat:@"ERR:root helper 启动失败 %d(%@)",
+                spawnError, errnoName(spawnError)];
+    }
+
+    close(outPipe[1]);
+    NSMutableData *outData = [NSMutableData data];
+    char buf[4096];
+    ssize_t n;
+    while ((n = read(outPipe[0], buf, sizeof(buf))) > 0) {
+        [outData appendBytes:buf length:n];
+    }
+    close(outPipe[0]);
+
+    int status = 0;
+    waitpid(pid, &status, 0);
+    NSString *output = [[NSString alloc] initWithData:outData encoding:NSUTF8StringEncoding] ?: @"";
+    int code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    if (code == 0) return @"OK";
+    return [NSString stringWithFormat:@"ERR:helper 退出码 %d %@", code, output];
+}
+
+#pragma mark - 后端二：shell（仅越狱机上有 /bin/sh 时可用）
+
++ (NSString *)availableShell {
+    for (NSUInteger i = 0; i < sizeof(kShellCandidates) / sizeof(kShellCandidates[0]); i++) {
+        if ([[NSFileManager defaultManager] isExecutableFileAtPath:kShellCandidates[i]]) {
+            return kShellCandidates[i];
+        }
+    }
+    return nil;
+}
+
++ (NSString *)runShellCommand:(NSString *)command {
+    NSString *shell = [self availableShell];
+    if (!shell) {
+        return @"ERR:本机没有 shell（iOS 不含 /bin/sh），且 root helper 方式不可用";
+    }
+    NSArray *args = @[shell, @"-c", command];
+    NSUInteger argCount = args.count;
+    char **argsC = (char **)calloc(argCount + 1, sizeof(char *));
+    for (NSUInteger i = 0; i < argCount; i++) {
+        argsC[i] = strdup([[args objectAtIndex:i] UTF8String]);
+    }
+    argsC[argCount] = NULL;
+
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_set_persona_np(&attr, 99, POSIX_SPAWN_PERSONA_FLAGS_OVERRIDE);
+    posix_spawnattr_set_persona_uid_np(&attr, 0);
+    posix_spawnattr_set_persona_gid_np(&attr, 0);
+
+    posix_spawn_file_actions_t action;
+    posix_spawn_file_actions_init(&action);
+    int outPipe[2];
+    pipe(outPipe);
+    posix_spawn_file_actions_adddup2(&action, outPipe[1], STDOUT_FILENO);
+    posix_spawn_file_actions_adddup2(&action, outPipe[1], STDERR_FILENO);
+    posix_spawn_file_actions_addclose(&action, outPipe[0]);
+
+    pid_t pid = -1;
     int spawnError = posix_spawn(&pid, [shell UTF8String], &action, &attr,
                                  (char *const *)argsC, NULL);
     posix_spawnattr_destroy(&attr);
@@ -72,7 +193,7 @@ static NSString *const kBuiltinASUP = @"<?xml version=\"1.0\" encoding=\"UTF-8\"
     if (spawnError != 0) {
         close(outPipe[0]);
         close(outPipe[1]);
-        return [NSString stringWithFormat:@"spawn 失败: %d（检查 persona-mgmt 权限）", spawnError];
+        return [NSString stringWithFormat:@"ERR:spawn 失败 %d(%@)", spawnError, errnoName(spawnError)];
     }
 
     close(outPipe[1]);
@@ -91,6 +212,81 @@ static NSString *const kBuiltinASUP = @"<?xml version=\"1.0\" encoding=\"UTF-8\"
     return [NSString stringWithFormat:@"退出码 %d\n%@", code, output];
 }
 
+#pragma mark - 结构化操作（两种后端都支持）
+
+// 把系统 plist 拷到工作目录并放开权限
++ (NSString *)rootPull:(NSString *)systemPath to:(NSString *)dest {
+    NSString *helper = [self spawnSelfAsRoot:@[@"pull", systemPath, dest]];
+    if ([helper hasPrefix:@"OK"]) return helper;
+
+    NSString *cmd = [NSString stringWithFormat:
+        @"cp -f '%@' '%@' >/dev/null 2>&1 && chmod 666 '%@' >/dev/null 2>&1 && echo PULL_OK",
+        systemPath, dest, dest];
+    NSString *sh = [self runShellCommand:cmd];
+    if ([sh containsString:@"PULL_OK"]) return @"OK";
+    return [NSString stringWithFormat:@"%@\n(shell: %@)", helper, sh];
+}
+
+// 把工作副本拷回系统路径，恢复 root:wheel 0644
++ (NSString *)rootPush:(NSString *)src to:(NSString *)systemPath {
+    NSString *helper = [self spawnSelfAsRoot:@[@"push", src, systemPath]];
+    if ([helper hasPrefix:@"OK"]) return helper;
+
+    NSString *cmd = [NSString stringWithFormat:
+        @"cp -f '%@' '%@' >/dev/null 2>&1 && chown root:wheel '%@' >/dev/null 2>&1 && chmod 644 '%@' >/dev/null 2>&1 && echo PUSH_OK",
+        src, systemPath, systemPath, systemPath];
+    NSString *sh = [self runShellCommand:cmd];
+    if ([sh containsString:@"PUSH_OK"]) return @"OK";
+    return [NSString stringWithFormat:@"%@\n(shell: %@)", helper, sh];
+}
+
+// 安装到受管偏好目录（自动建目录 + root:wheel 0644）
++ (NSString *)rootInstall:(NSString *)src to:(NSString *)dst {
+    NSString *helper = [self spawnSelfAsRoot:@[@"install", src, dst]];
+    if ([helper hasPrefix:@"OK"]) return helper;
+
+    NSString *cmd = [NSString stringWithFormat:
+        @"mkdir -p '%@' && cp -f '%@' '%@' && chown root:wheel '%@' && chmod 644 '%@' && echo INSTALL_OK",
+        [dst stringByDeletingLastPathComponent], src, dst, dst, dst];
+    NSString *sh = [self runShellCommand:cmd];
+    if ([sh containsString:@"INSTALL_OK"]) return @"OK";
+    return [NSString stringWithFormat:@"%@\n(shell: %@)", helper, sh];
+}
+
++ (NSString *)rootRemove:(NSString *)path {
+    NSString *helper = [self spawnSelfAsRoot:@[@"remove", path]];
+    if ([helper hasPrefix:@"OK"]) return helper;
+
+    NSString *cmd = [NSString stringWithFormat:@"rm -f '%@' && echo REMOVE_OK", path];
+    NSString *sh = [self runShellCommand:cmd];
+    if ([sh containsString:@"REMOVE_OK"]) return @"OK";
+    return [NSString stringWithFormat:@"%@\n(shell: %@)", helper, sh];
+}
+
+// 杀掉指定守护进程，让系统重新读取配置
++ (NSString *)rootKill:(NSString *)processName {
+    NSString *helper = [self spawnSelfAsRoot:@[@"kill", processName]];
+    if ([helper hasPrefix:@"OK"]) return helper;
+
+    NSString *cmd = [NSString stringWithFormat:
+        @"killall -9 '%@' >/dev/null 2>&1; echo KILL_OK", processName];
+    NSString *sh = [self runShellCommand:cmd];
+    if ([sh containsString:@"KILL_OK"]) return @"OK";
+    return [NSString stringWithFormat:@"%@\n(shell: %@)", helper, sh];
+}
+
+#pragma mark - 对外接口
+
+// 以 root 执行一条 shell 命令（保留兼容；无 shell 时会明确提示）
++ (NSString *)runRootCommand:(NSString *)command {
+    return [self runShellCommand:command];
+}
+
+// 杀进程（供「重启生效」使用）
++ (NSString *)killProcess:(NSString *)processName {
+    return [self rootKill:processName];
+}
+
 // App 可读写的临时目录（root 也能访问）
 + (NSString *)workDir {
     NSArray *paths = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
@@ -102,19 +298,13 @@ static NSString *const kBuiltinASUP = @"<?xml version=\"1.0\" encoding=\"UTF-8\"
 // 把系统 plist 拷到工作目录并放开权限，返回工作副本路径
 + (NSString *)pullPlist:(NSString *)systemPath toName:(NSString *)name {
     NSString *tmp = [[self workDir] stringByAppendingPathComponent:name];
-    NSString *cmd = [NSString stringWithFormat:
-        @"cp -f '%@' '%@' >/dev/null 2>&1; chmod 666 '%@' >/dev/null 2>&1; echo PULL_OK",
-        systemPath, tmp, tmp];
-    [self runRootCommand:cmd];
+    [self rootPull:systemPath to:tmp];
     return tmp;
 }
 
 // 把工作副本拷回系统路径，恢复 root:wheel 0644
 + (NSString *)pushPlist:(NSString *)tmp toPath:(NSString *)systemPath {
-    NSString *cmd = [NSString stringWithFormat:
-        @"cp -f '%@' '%@' >/dev/null 2>&1 && chown root:wheel '%@' >/dev/null 2>&1 && chmod 644 '%@' >/dev/null 2>&1 && echo PUSH_OK",
-        tmp, systemPath, systemPath, systemPath];
-    return [self runRootCommand:cmd];
+    return [self rootPush:tmp to:systemPath];
 }
 
 #pragma mark - 监督状态
@@ -128,8 +318,9 @@ static NSString *const kBuiltinASUP = @"<?xml version=\"1.0\" encoding=\"UTF-8\"
     if (!wrote) return @"WRITE_TMP_FAIL";
     NSString *out = [self pushPlist:tmp toPath:kCloudPlist];
     // 刷新配置与设置守护进程
-    [self runRootCommand:@"killall -9 profiled >/dev/null 2>&1; killall -9 Preferences >/dev/null 2>&1; echo REFRESH_OK"];
-    if ([out containsString:@"PUSH_OK"]) return @"SUPERVISION_OK";
+    [self rootKill:@"profiled"];
+    [self rootKill:@"Preferences"];
+    if ([out containsString:@"OK"]) return @"SUPERVISION_OK";
     return [NSString stringWithFormat:@"SUPERVISION_FAIL\n%@", out];
 }
 
@@ -173,7 +364,7 @@ static NSString *const kBuiltinASUP = @"<?xml version=\"1.0\" encoding=\"UTF-8\"
     BOOL wrote = [root writeToFile:tmp atomically:YES];
     if (!wrote) return @"WRITE_TMP_FAIL";
     NSString *out = [self pushPlist:tmp toPath:kUserSettings];
-    if ([out containsString:@"PUSH_OK"]) return @"DELAY_OK";
+    if ([out containsString:@"OK"]) return @"DELAY_OK";
     return [NSString stringWithFormat:@"DELAY_FAIL\n%@", out];
 }
 
@@ -191,19 +382,14 @@ static NSString *const kBuiltinASUP = @"<?xml version=\"1.0\" encoding=\"UTF-8\"
 }
 
 + (NSString *)installPlistAtPath:(NSString *)srcPath result:(BOOL *)success {
-    NSString *cmd = [NSString stringWithFormat:
-        @"mkdir -p '%@' && cp -f '%@' '%@' && chown root:wheel '%@' && chmod 644 '%@' && echo INSTALL_OK",
-        kManagedDir, srcPath, kManagedFile, kManagedFile, kManagedFile];
-    NSString *out = [self runRootCommand:cmd];
-    if (success) *success = [out containsString:@"INSTALL_OK"];
+    NSString *out = [self rootInstall:srcPath to:kManagedFile];
+    if (success) *success = [out containsString:@"OK"];
     return out;
 }
 
 + (NSString *)removeManagedPlistResult:(BOOL *)success {
-    NSString *cmd = [NSString stringWithFormat:
-        @"rm -f '%@' && echo REMOVE_OK", kManagedFile];
-    NSString *out = [self runRootCommand:cmd];
-    if (success) *success = [out containsString:@"REMOVE_OK"];
+    NSString *out = [self rootRemove:kManagedFile];
+    if (success) *success = [out containsString:@"OK"];
     return out;
 }
 
@@ -223,7 +409,9 @@ static NSString *const kBuiltinASUP = @"<?xml version=\"1.0\" encoding=\"UTF-8\"
     NSString *c = [self installBuiltinASUPResult:&ok3];
     [log appendFormat:@"③ AlternateSU: %@\n%@\n", ok3 ? @"成功" : @"失败", c];
 
-    [self runRootCommand:@"killall -9 profiled >/dev/null 2>&1; killall -9 Preferences >/dev/null 2>&1; killall -9 mobileassetd >/dev/null 2>&1; echo REFRESH_OK"];
+    [self rootKill:@"profiled"];
+    [self rootKill:@"Preferences"];
+    [self rootKill:@"mobileassetd"];
 
     BOOL all = ok1 && ok2 && ok3;
     [log appendFormat:@"\n结果: %@\n建议重启手机后到 设置→通用→软件更新 查看", all ? @"全部完成" : @"部分失败（见上方）"];
@@ -245,7 +433,8 @@ static NSString *const kBuiltinASUP = @"<?xml version=\"1.0\" encoding=\"UTF-8\"
     NSString *c = [self removeManagedPlistResult:&ok3];
     [log appendFormat:@"③ 删除 ASUP: %@\n%@\n", ok3 ? @"成功" : @"失败", c];
 
-    [self runRootCommand:@"killall -9 profiled >/dev/null 2>&1; killall -9 Preferences >/dev/null 2>&1; echo REFRESH_OK"];
+    [self rootKill:@"profiled"];
+    [self rootKill:@"Preferences"];
     BOOL all = ok1 && ok2 && ok3;
     [log appendFormat:@"\n结果: %@", all ? @"已全部还原" : @"部分失败（见上方）"];
     if (success) *success = all;
@@ -301,6 +490,84 @@ static NSString *const kBuiltinASUP = @"<?xml version=\"1.0\" encoding=\"UTF-8\"
     return [NSString stringWithFormat:
         @"监督: %@\n90 天延迟: %@\nASUP: %@",
         sup ? @"已开启" : @"未开启", dv, perm];
+}
+
+#pragma mark - root helper 模式（被 persona override 拉起时执行，uid 0）
+
++ (int)runRootHelperMain:(NSArray *)argv {
+    if (argv.count < 3) return 2;
+    NSString *op = [argv objectAtIndex:2];
+    NSFileManager *fm = [NSFileManager defaultManager];
+
+    if ([op isEqualToString:@"pull"] && argv.count >= 5) {
+        NSString *src = [argv objectAtIndex:3];
+        NSString *dst = [argv objectAtIndex:4];
+        [fm removeItemAtPath:dst error:nil];
+        if (![fm copyItemAtPath:src toPath:dst error:nil]) {
+            fprintf(stderr, "copy %s -> %s 失败\n", [src UTF8String], [dst UTF8String]);
+            return 3;
+        }
+        chmod([dst fileSystemRepresentation], 0666);
+        printf("OK\n");
+        return 0;
+    }
+
+    if ([op isEqualToString:@"push"] && argv.count >= 5) {
+        NSString *src = [argv objectAtIndex:3];
+        NSString *dst = [argv objectAtIndex:4];
+        [fm removeItemAtPath:dst error:nil];
+        if (![fm copyItemAtPath:src toPath:dst error:nil]) {
+            fprintf(stderr, "copy %s -> %s 失败\n", [src UTF8String], [dst UTF8String]);
+            return 3;
+        }
+        chown([dst fileSystemRepresentation], 0, 0);
+        chmod([dst fileSystemRepresentation], 0644);
+        printf("OK\n");
+        return 0;
+    }
+
+    if ([op isEqualToString:@"install"] && argv.count >= 5) {
+        NSString *src = [argv objectAtIndex:3];
+        NSString *dst = [argv objectAtIndex:4];
+        NSString *parent = [dst stringByDeletingLastPathComponent];
+        if (![fm createDirectoryAtPath:parent withIntermediateDirectories:YES attributes:nil error:nil]) {
+            fprintf(stderr, "mkdir %s 失败\n", [parent UTF8String]);
+            return 4;
+        }
+        chown([parent fileSystemRepresentation], 0, 0);
+        chmod([parent fileSystemRepresentation], 0755);
+        [fm removeItemAtPath:dst error:nil];
+        if (![fm copyItemAtPath:src toPath:dst error:nil]) {
+            fprintf(stderr, "copy %s -> %s 失败\n", [src UTF8String], [dst UTF8String]);
+            return 5;
+        }
+        chown([dst fileSystemRepresentation], 0, 0);
+        chmod([dst fileSystemRepresentation], 0644);
+        printf("OK\n");
+        return 0;
+    }
+
+    if ([op isEqualToString:@"remove"] && argv.count >= 4) {
+        NSString *path = [argv objectAtIndex:3];
+        [fm removeItemAtPath:path error:nil];
+        printf("OK\n");
+        return 0;
+    }
+
+    if ([op isEqualToString:@"kill"] && argv.count >= 4) {
+        NSString *name = [argv objectAtIndex:3];
+        int killed = killProcessesNamed([name UTF8String]);
+        printf("OK killed=%d\n", killed);
+        return 0;
+    }
+
+    if ([op isEqualToString:@"whoami"]) {
+        printf("uid=%d gid=%d\n", getuid(), getgid());
+        return 0;
+    }
+
+    fprintf(stderr, "未知操作 %s\n", [op UTF8String]);
+    return 6;
 }
 
 #pragma mark - 内置延迟描述文件（可选，供 Safari 安装）
