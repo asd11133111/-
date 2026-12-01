@@ -1,0 +1,23 @@
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Theos
+        uses: Randomblock1/theos-action@v1
+
+      - name: Build IPA
+        working-directory: phone-agent
+        run: make clean && make package FINALPACKAGE=1
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: 小旺数码-IPA
+          path: phone-agent/packages/*.ipa
+          if-no-files-found: error
